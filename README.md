@@ -23,13 +23,17 @@ producer ──▶ API ──▶ Kafka | SQS ──▶ worker ──▶ your end
 - **Exponential backoff with full jitter**, so a fleet of workers does not
   retry a struggling endpoint in lockstep.
 - **Dead-lettering** after `MAX_ATTEMPTS`, with the last status code and error
-  preserved on the delivery record.
+  preserved on the delivery record. A `4xx` (except `408`/`425`/`429`) or a
+  `3xx` is permanent and dead-letters on the first attempt.
 - **Per-endpoint sliding-window rate limiting**. A throttled delivery is
   re-queued without consuming an attempt.
 - **HMAC-SHA256 request signing** (Stripe-style `t=<ts>,v1=<sig>`), with replay
   protection and multi-signature support for secret rotation.
-- **Idempotent ingestion** via a caller-supplied `Idempotency-Key`.
-- **Dead-letter replay** through the API.
+- **Idempotent ingestion** via a caller-supplied `Idempotency-Key`, with a
+  short claim lease so a crashed request does not block retries, and a body
+  fingerprint so a reused key cannot silently drop a different event.
+- **Dead-letter replay** through the API, and endpoint listing/deactivation so
+  a receiver can be retired without losing its delivery history.
 - **SSRF guard on every delivery target**: scheme and credential checks at
   registration, plus DNS-resolution checks inside the connect path so a
   hostname that rebinds to `127.0.0.1` or `169.254.169.254` never gets dialled.

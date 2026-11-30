@@ -60,9 +60,12 @@ looks idempotent.
 
 Three separate mechanisms, each doing one job:
 
-1. **Delivery lease** (`SET lock:delivery:<id> NX EX 30`) — stops a Kafka
-   rebalance or an SQS visibility expiry from producing two concurrent sends of
-   the same delivery.
+1. **Delivery lease** (`SET lock:delivery:<id> <token> NX EX <ttl>`) — stops a
+   Kafka rebalance or an SQS visibility expiry from producing two concurrent
+   sends of the same delivery. The TTL is `max(30s, 2 × DELIVERY_TIMEOUT_MS)`,
+   so it cannot expire while the attempt it guards is still running, and the
+   release is a compare-and-delete on the random token: if the TTL did lapse and
+   another worker took the lease, the first worker cannot evict it.
 2. **Sliding-window rate limit** per endpoint (sorted set + Lua, atomic) —
    protects a struggling receiver from the retry storm it caused. A rate-limited
    delivery is re-queued *without consuming an attempt*: being throttled by us
@@ -82,10 +85,18 @@ all at once.
 ```
 queued ──▶ delivered        (2xx, terminal)
   │
-  ├────▶ queued             (non-2xx / network error, attempts < max)
+  ├────▶ queued             (5xx, 408/425/429, network error; attempts < max)
   ├────▶ dead               (attempts == max, terminal)
+  ├────▶ dead               (3xx, or another 4xx: retrying cannot change it)
   └────▶ dead               (endpoint deleted or deactivated)
 ```
+
+Retryable and permanent failures are different questions. A `5xx`, `408`, `425`
+or `429` says *later*; a `4xx` says *this request is wrong*, and the payload,
+path or credentials will be just as wrong on the fifth attempt. A `3xx` is a
+receiver misconfiguration (the client never follows redirects). Permanent
+failures dead-letter on the first attempt, so a broken integration does not
+occupy a worker for four pointless retries.
 
 `queued` after a failure carries `nextAttemptAt`, so the scheduler is
 reconstructible from DynamoDB alone if Redis loses the schedule set.
@@ -97,8 +108,22 @@ and stores the response; a replay returns that same response with `200` instead
 of `202`, and creates no new deliveries. A concurrent request for a key still in
 flight gets `409`, not a duplicate.
 
+The claim is a **lease**, not a day-long lock: it is taken for 60 seconds and
+promoted to the full `IDEMPOTENCY_TTL_SEC` window only once the result is
+stored. A process that dies mid-request therefore blocks retries for a minute,
+not for a day. The claim also records a hash of the request body: reusing the
+key with a different body is a caller bug, and gets `422` rather than a `200`
+that silently drops the second event.
+
 Crucially, a *failed* request deletes the key, so the caller can legitimately
 retry rather than being locked out by their own failed attempt.
+
+## Endpoint lifecycle
+
+`GET /v1/endpoints` lists every endpoint without its secret. `DELETE
+/v1/endpoints/:id` deactivates one — it is idempotent, keeps the record so
+recorded deliveries still resolve, and makes the dispatcher dead-letter anything
+still queued for it instead of sending to a receiver that asked to stop.
 
 ## Delivery targets are untrusted input
 
@@ -122,7 +147,7 @@ The guard is split in two because either half alone is insufficient:
   resolves to `127.0.0.1`.
 
 The delivery client uses `node:http(s).request` rather than `fetch` for exactly
-this hook. It also never follows redirects: a `3xx` is a non-2xx attempt, so a
+this hook. It also never follows redirects: a `3xx` is a permanent failure, so a
 receiver cannot bounce the worker to an address the guard never saw.
 
 IPv4-mapped (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`)
