@@ -58,6 +58,41 @@ const schema = z.object({
   RATE_LIMIT_PER_SEC: z.coerce.number().int().positive().default(20),
   SCHEDULER_INTERVAL_MS: z.coerce.number().int().positive().default(200),
   IDEMPOTENCY_TTL_SEC: z.coerce.number().int().positive().default(86_400),
+}).superRefine((config, ctx) => {
+  // These are not independent knobs: the retry policy, the lease and the
+  // request timeout constrain each other. Catch impossible combinations at
+  // boot instead of discovering them as duplicate deliveries under load.
+  if (config.BASE_BACKOFF_MS > config.MAX_BACKOFF_MS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['BASE_BACKOFF_MS'],
+      message: 'BASE_BACKOFF_MS must not exceed MAX_BACKOFF_MS',
+    });
+  }
+
+  if (config.DELIVERY_TIMEOUT_MS > 120_000) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['DELIVERY_TIMEOUT_MS'],
+      message: 'DELIVERY_TIMEOUT_MS above 120000 holds a worker and its lease for too long',
+    });
+  }
+
+  if (config.MAX_ATTEMPTS > 25) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['MAX_ATTEMPTS'],
+      message: 'MAX_ATTEMPTS above 25 cannot finish inside the retry cap',
+    });
+  }
+
+  if (config.SCHEDULER_INTERVAL_MS > 60_000) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['SCHEDULER_INTERVAL_MS'],
+      message: 'SCHEDULER_INTERVAL_MS above 60000 makes retries late by minutes',
+    });
+  }
 });
 
 export type Config = z.infer<typeof schema>;
