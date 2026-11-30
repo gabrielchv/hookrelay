@@ -42,6 +42,9 @@ import type { DeliveryClient, DeliveryRequest, DeliveryResult } from '../ports.j
  * on the receiver side (an http->https upgrade, a moved path) that also cannot
  * resolve itself.
  */
+/** Slack between the idle timeout and the hard deadline, in milliseconds. */
+const DEADLINE_GRACE_MS = 250;
+
 export function isPermanentHttpStatus(statusCode: number | null): boolean {
   if (statusCode === null) return false;
   if (statusCode >= 300 && statusCode < 400) return true;
@@ -70,6 +73,15 @@ function findUnsafeUrlError(error: unknown): UnsafeUrlError | null {
   return null;
 }
 
+/**
+ * A request that never settles, forever.
+ *
+ * `timeout` on `http.request` is an *idle* socket timeout: it fires when no
+ * bytes move for that long. A receiver that writes one byte every few seconds
+ * keeps resetting it, so the attempt can outlive its own lease and hold a
+ * worker slot indefinitely. The hard deadline below is wall-clock and
+ * independent of socket activity.
+ */
 export class HttpDeliveryClient implements DeliveryClient {
   private readonly allowPrivate: boolean;
   private readonly lookup: GuardedLookup;
@@ -99,9 +111,11 @@ export class HttpDeliveryClient implements DeliveryClient {
 
     return new Promise<DeliveryResult>((resolve) => {
       let settled = false;
+      let deadline: NodeJS.Timeout | undefined;
       const finish = (result: DeliveryResult): void => {
         if (settled) return;
         settled = true;
+        if (deadline) clearTimeout(deadline);
         resolve(result);
       };
 
@@ -168,6 +182,16 @@ export class HttpDeliveryClient implements DeliveryClient {
         outgoing.destroy(new Error(`timed out after ${request.timeoutMs}ms`));
       });
       outgoing.on('error', fail);
+
+      // Wall-clock ceiling for the whole exchange, including a slow trickle of
+      // headers or body bytes that would keep resetting the idle timeout. The
+      // small grace lets the idle timeout fire first in the common "no answer
+      // at all" case, so the error names the more precise cause.
+      const deadlineMs = request.timeoutMs + DEADLINE_GRACE_MS;
+      deadline = setTimeout(() => {
+        outgoing.destroy(new Error(`deadline of ${deadlineMs}ms exceeded`));
+      }, deadlineMs);
+      deadline.unref();
 
       outgoing.end(body);
     });

@@ -201,4 +201,28 @@ describe('HttpDeliveryClient', () => {
       expect(isPermanentHttpStatus(statusCode)).toBe(false);
     }
   });
+
+  it('enforces a wall-clock deadline against a trickling receiver', async () => {
+    // Every chunk resets the idle socket timeout, so without a hard deadline
+    // this attempt would hang until the receiver decided to finish.
+    // No response head, just bytes on the socket: enough to reset the idle
+    // timeout on every tick, never enough to complete a response.
+    const receiver = await startReceiver((_request, response) => {
+      // A valid status line, then endless header bytes: the response never
+      // completes, and every byte resets the idle socket timeout.
+      response.socket?.write('HTTP/1.1 200 OK\r\n');
+      const drip = setInterval(() => response.socket?.write('x'), 20);
+      response.on('close', () => clearInterval(drip));
+    });
+
+    const client = new HttpDeliveryClient({ allowPrivateEndpoints: true });
+    const startedAt = Date.now();
+    const result = await client.send(
+      request(`http://127.0.0.1:${receiver.port}/hook`, { timeoutMs: 250 }),
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/deadline of 500ms exceeded/);
+    expect(Date.now() - startedAt).toBeLessThan(1500);
+  });
 });
