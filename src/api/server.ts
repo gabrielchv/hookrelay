@@ -108,27 +108,6 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
     return reply.status(500).send({ error: 'internal_error' });
   });
 
-  // Registered before the routes so Fastify applies it to every /v1 handler.
-  // /healthz is intentionally left out: probes cannot carry a credential.
-  if (config.API_KEY) {
-    const expected = config.API_KEY;
-    app.addHook('onRequest', async (request, reply) => {
-      if (!request.url.startsWith('/v1/')) return;
-
-      const presented = extractApiKey(request.headers);
-      if (!presented || !apiKeyEquals(presented, expected)) {
-        logger.warn({ url: request.url, ip: request.ip }, 'rejected unauthenticated request');
-        return reply
-          .status(401)
-          .header('www-authenticate', 'Bearer realm="hookrelay"')
-          .send({ error: 'unauthorized' });
-      }
-    });
-    logger.info('API key required for /v1 routes');
-  } else {
-    logger.warn('API_KEY is not set: /v1 routes are unauthenticated');
-  }
-
   app.get('/healthz', async (_request, reply) => {
     let redis = false;
     try {
@@ -142,214 +121,238 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
     return { status: 'ok', redis, broker: config.BROKER };
   });
 
-  app.post('/v1/endpoints', async (request, reply) => {
-    const input = inputSchema.parse(request.body);
-    const endpoint: Endpoint = {
-      id: randomUUID(),
-      url: input.url,
-      secret: input.secret ?? randomBytes(32).toString('hex'),
-      eventTypes: input.eventTypes,
-      active: true,
-      createdAt: new Date().toISOString(),
-    };
-    await endpoints.create(endpoint);
-    logger.info({ endpointId: endpoint.id, url: endpoint.url }, 'endpoint registered');
-
-    // The secret is returned exactly once. GET never exposes it again.
-    return reply.status(201).send(endpoint);
-  });
-
-  app.get<{ Params: { id: string } }>('/v1/endpoints/:id', async (request, reply) => {
-    const endpoint = await endpoints.get(request.params.id);
-    if (!endpoint) return reply.status(404).send({ error: 'endpoint_not_found' });
-    return publicEndpoint(endpoint);
-  });
-
-  app.post('/v1/events', async (request, reply) => {
-    const idempotencyKey = request.headers['idempotency-key'];
-    if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0) {
-      return reply.status(400).send({
-        error: 'missing_idempotency_key',
-        message: 'Send an Idempotency-Key header to make event ingestion safe to retry.',
+  // Auth is scoped to this plugin, not matched against the request URL. A
+  // string-prefix check has to stay in sync with the router's own URL handling
+  // (encoding, duplicate slashes, trailing segments); an encapsulated hook is
+  // applied by the router itself to exactly the routes registered below, and
+  // nothing else. /healthz is outside the plugin, so probes need no credential.
+  app.register(async (v1) => {
+    if (config.API_KEY) {
+      const expected = config.API_KEY;
+      v1.addHook('onRequest', async (request, reply) => {
+        const presented = extractApiKey(request.headers);
+        if (!presented || !apiKeyEquals(presented, expected)) {
+          logger.warn({ url: request.url, ip: request.ip }, 'rejected unauthenticated request');
+          return reply
+            .status(401)
+            .header('www-authenticate', 'Bearer realm="hookrelay"')
+            .send({ error: 'unauthorized' });
+        }
       });
-    }
-    if (idempotencyKey.length > 200) {
-      return reply.status(400).send({ error: 'idempotency_key_too_long' });
+      logger.info('API key required for /v1 routes');
+    } else {
+      logger.warn('API_KEY is not set: /v1 routes are unauthenticated');
     }
 
-    const input = eventSchema.parse(request.body);
-    const idemKey = `idem:${idempotencyKey}`;
-    const resultKey = `${idemKey}:result`;
+    v1.post('/v1/endpoints', async (request, reply) => {
+      const input = inputSchema.parse(request.body);
+      const endpoint: Endpoint = {
+        id: randomUUID(),
+        url: input.url,
+        secret: input.secret ?? randomBytes(32).toString('hex'),
+        eventTypes: input.eventTypes,
+        active: true,
+        createdAt: new Date().toISOString(),
+      };
+      await endpoints.create(endpoint);
+      logger.info({ endpointId: endpoint.id, url: endpoint.url }, 'endpoint registered');
 
-    const fingerprint = fingerprintOf(input);
-    const leaseSeconds = Math.min(IDEMPOTENCY_LEASE_SECONDS, config.IDEMPOTENCY_TTL_SEC);
-    const acquired = await kv.setIfAbsent(
-      idemKey,
-      `in_progress:${fingerprint}`,
-      leaseSeconds,
-    );
-    if (!acquired) {
-      const claim = await kv.get(idemKey);
-      if (claim && !claim.endsWith(`:${fingerprint}`)) {
-        return reply.status(422).send({
-          error: 'idempotency_key_reused',
-          message:
-            'This Idempotency-Key was already used with a different request body.',
+      // The secret is returned exactly once. GET never exposes it again.
+      return reply.status(201).send(endpoint);
+    });
+
+    v1.get<{ Params: { id: string } }>('/v1/endpoints/:id', async (request, reply) => {
+      const endpoint = await endpoints.get(request.params.id);
+      if (!endpoint) return reply.status(404).send({ error: 'endpoint_not_found' });
+      return publicEndpoint(endpoint);
+    });
+
+    v1.post('/v1/events', async (request, reply) => {
+      const idempotencyKey = request.headers['idempotency-key'];
+      if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0) {
+        return reply.status(400).send({
+          error: 'missing_idempotency_key',
+          message: 'Send an Idempotency-Key header to make event ingestion safe to retry.',
+        });
+      }
+      if (idempotencyKey.length > 200) {
+        return reply.status(400).send({ error: 'idempotency_key_too_long' });
+      }
+
+      const input = eventSchema.parse(request.body);
+      const idemKey = `idem:${idempotencyKey}`;
+      const resultKey = `${idemKey}:result`;
+
+      const fingerprint = fingerprintOf(input);
+      const leaseSeconds = Math.min(IDEMPOTENCY_LEASE_SECONDS, config.IDEMPOTENCY_TTL_SEC);
+      const acquired = await kv.setIfAbsent(
+        idemKey,
+        `in_progress:${fingerprint}`,
+        leaseSeconds,
+      );
+      if (!acquired) {
+        const claim = await kv.get(idemKey);
+        if (claim && !claim.endsWith(`:${fingerprint}`)) {
+          return reply.status(422).send({
+            error: 'idempotency_key_reused',
+            message:
+              'This Idempotency-Key was already used with a different request body.',
+          });
+        }
+
+        const cached = await kv.get(resultKey);
+        if (cached) {
+          return reply.status(200).send(JSON.parse(cached));
+        }
+        // A concurrent request holds the key but has not finished yet.
+        return reply.status(409).send({
+          error: 'idempotency_in_flight',
+          message: 'A request with this Idempotency-Key is still being processed.',
         });
       }
 
-      const cached = await kv.get(resultKey);
-      if (cached) {
-        return reply.status(200).send(JSON.parse(cached));
-      }
-      // A concurrent request holds the key but has not finished yet.
-      return reply.status(409).send({
-        error: 'idempotency_in_flight',
-        message: 'A request with this Idempotency-Key is still being processed.',
-      });
-    }
-
-    try {
-      const event: EventEnvelope = {
-        id: randomUUID(),
-        type: input.type,
-        data: input.data,
-        createdAt: new Date().toISOString(),
-      };
-
-      const all = await endpoints.listAll();
-      const targets = all.filter(
-        (endpoint) =>
-          endpoint.active &&
-          (endpoint.eventTypes.includes('*') || endpoint.eventTypes.includes(event.type)),
-      );
-
-      const created: Delivery[] = [];
-      for (const endpoint of targets) {
-        const delivery: Delivery = {
+      try {
+        const event: EventEnvelope = {
           id: randomUUID(),
-          eventId: event.id,
-          endpointId: endpoint.id,
-          url: endpoint.url,
-          payload: event,
-          status: 'queued',
-          attempts: 0,
-          maxAttempts: config.MAX_ATTEMPTS,
-          lastStatusCode: null,
-          lastError: null,
-          nextAttemptAt: null,
+          type: input.type,
+          data: input.data,
           createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
         };
-        await deliveries.create(delivery);
 
-        // Publish immediately after creating the row, and handle the failure
-        // here rather than in a second loop.
-        //
-        // The previous shape created every row first and published afterwards,
-        // so a publish that threw part-way through left two kinds of damage: the
-        // rows already published still went out, and the rows not yet published
-        // stayed `queued` with no broker message and no schedule entry — stranded
-        // forever. Worse, the request then failed and the `catch` deleted the
-        // idempotency key, so the caller's retry re-ran the whole fan-out and
-        // created a *second* set of deliveries. Every endpoint got the event
-        // twice, under two different delivery ids.
-        //
-        // A delivery that cannot be enqueued is now recorded as `dead` with the
-        // reason, visible in the API and replayable with
-        // `POST /v1/deliveries/:id/replay`. The rest of the fan-out proceeds, and
-        // the idempotency result is still stored, so a retry is a no-op instead
-        // of a duplicate.
-        try {
-          await broker.publish({
-            deliveryId: delivery.id,
-            eventId: delivery.eventId,
-            endpointId: delivery.endpointId,
-            enqueuedAt: Date.now(),
-          });
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          const dead: Delivery = {
-            ...delivery,
-            status: 'dead',
-            lastError: `could not enqueue: ${reason}`,
+        const all = await endpoints.listAll();
+        const targets = all.filter(
+          (endpoint) =>
+            endpoint.active &&
+            (endpoint.eventTypes.includes('*') || endpoint.eventTypes.includes(event.type)),
+        );
+
+        const created: Delivery[] = [];
+        for (const endpoint of targets) {
+          const delivery: Delivery = {
+            id: randomUUID(),
+            eventId: event.id,
+            endpointId: endpoint.id,
+            url: endpoint.url,
+            payload: event,
+            status: 'queued',
+            attempts: 0,
+            maxAttempts: config.MAX_ATTEMPTS,
+            lastStatusCode: null,
+            lastError: null,
+            nextAttemptAt: null,
+            createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           };
-          await deliveries.update(dead);
-          logger.error(
-            { deliveryId: delivery.id, endpointId: endpoint.id, err: error },
-            'could not enqueue delivery; recorded as dead',
-          );
-          created.push(dead);
-          continue;
+          await deliveries.create(delivery);
+
+          // Publish immediately after creating the row, and handle the failure
+          // here rather than in a second loop.
+          //
+          // The previous shape created every row first and published afterwards,
+          // so a publish that threw part-way through left two kinds of damage: the
+          // rows already published still went out, and the rows not yet published
+          // stayed `queued` with no broker message and no schedule entry — stranded
+          // forever. Worse, the request then failed and the `catch` deleted the
+          // idempotency key, so the caller's retry re-ran the whole fan-out and
+          // created a *second* set of deliveries. Every endpoint got the event
+          // twice, under two different delivery ids.
+          //
+          // A delivery that cannot be enqueued is now recorded as `dead` with the
+          // reason, visible in the API and replayable with
+          // `POST /v1/deliveries/:id/replay`. The rest of the fan-out proceeds, and
+          // the idempotency result is still stored, so a retry is a no-op instead
+          // of a duplicate.
+          try {
+            await broker.publish({
+              deliveryId: delivery.id,
+              eventId: delivery.eventId,
+              endpointId: delivery.endpointId,
+              enqueuedAt: Date.now(),
+            });
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            const dead: Delivery = {
+              ...delivery,
+              status: 'dead',
+              lastError: `could not enqueue: ${reason}`,
+              updatedAt: new Date().toISOString(),
+            };
+            await deliveries.update(dead);
+            logger.error(
+              { deliveryId: delivery.id, endpointId: endpoint.id, err: error },
+              'could not enqueue delivery; recorded as dead',
+            );
+            created.push(dead);
+            continue;
+          }
+
+          created.push(delivery);
         }
 
-        created.push(delivery);
+        const response = {
+          eventId: event.id,
+          type: event.type,
+          deliveries: created.map((delivery) => ({
+            id: delivery.id,
+            endpointId: delivery.endpointId,
+            url: delivery.url,
+          })),
+        };
+
+        await kv.set(resultKey, JSON.stringify(response), config.IDEMPOTENCY_TTL_SEC);
+        // Promote the lease to a completed claim with the full window, so a retry
+        // after the lease lapses replays the stored result instead of creating a
+        // second event.
+        await kv.set(idemKey, `done:${fingerprint}`, config.IDEMPOTENCY_TTL_SEC);
+        logger.info(
+          { eventId: event.id, type: event.type, deliveries: created.length },
+          'event accepted',
+        );
+        return reply.status(202).send(response);
+      } catch (error) {
+        // Do not poison the idempotency key: the caller must be able to retry.
+        await kv.del(idemKey);
+        throw error;
       }
+    });
 
-      const response = {
-        eventId: event.id,
-        type: event.type,
-        deliveries: created.map((delivery) => ({
-          id: delivery.id,
-          endpointId: delivery.endpointId,
-          url: delivery.url,
-        })),
-      };
-
-      await kv.set(resultKey, JSON.stringify(response), config.IDEMPOTENCY_TTL_SEC);
-      // Promote the lease to a completed claim with the full window, so a retry
-      // after the lease lapses replays the stored result instead of creating a
-      // second event.
-      await kv.set(idemKey, `done:${fingerprint}`, config.IDEMPOTENCY_TTL_SEC);
-      logger.info(
-        { eventId: event.id, type: event.type, deliveries: created.length },
-        'event accepted',
-      );
-      return reply.status(202).send(response);
-    } catch (error) {
-      // Do not poison the idempotency key: the caller must be able to retry.
-      await kv.del(idemKey);
-      throw error;
-    }
-  });
-
-  app.get<{ Params: { id: string } }>('/v1/deliveries/:id', async (request, reply) => {
-    const delivery = await deliveries.get(request.params.id);
-    if (!delivery) return reply.status(404).send({ error: 'delivery_not_found' });
-    return delivery;
-  });
-
-  app.post<{ Params: { id: string } }>(
-    '/v1/deliveries/:id/replay',
-    async (request, reply) => {
+    v1.get<{ Params: { id: string } }>('/v1/deliveries/:id', async (request, reply) => {
       const delivery = await deliveries.get(request.params.id);
       if (!delivery) return reply.status(404).send({ error: 'delivery_not_found' });
-      if (delivery.status === 'delivered') {
-        return reply.status(409).send({ error: 'delivery_already_delivered' });
-      }
+      return delivery;
+    });
 
-      const replay: Delivery = {
-        ...delivery,
-        status: 'queued',
-        attempts: 0,
-        lastError: null,
-        lastStatusCode: null,
-        nextAttemptAt: null,
-        updatedAt: new Date().toISOString(),
-      };
-      await deliveries.update(replay);
-      await broker.publish({
-        deliveryId: replay.id,
-        eventId: replay.eventId,
-        endpointId: replay.endpointId,
-        enqueuedAt: Date.now(),
-      });
+    v1.post<{ Params: { id: string } }>(
+      '/v1/deliveries/:id/replay',
+      async (request, reply) => {
+        const delivery = await deliveries.get(request.params.id);
+        if (!delivery) return reply.status(404).send({ error: 'delivery_not_found' });
+        if (delivery.status === 'delivered') {
+          return reply.status(409).send({ error: 'delivery_already_delivered' });
+        }
 
-      logger.info({ deliveryId: replay.id }, 'delivery replay requested');
-      return reply.status(202).send({ deliveryId: replay.id, status: replay.status });
-    },
-  );
+        const replay: Delivery = {
+          ...delivery,
+          status: 'queued',
+          attempts: 0,
+          lastError: null,
+          lastStatusCode: null,
+          nextAttemptAt: null,
+          updatedAt: new Date().toISOString(),
+        };
+        await deliveries.update(replay);
+        await broker.publish({
+          deliveryId: replay.id,
+          eventId: replay.eventId,
+          endpointId: replay.endpointId,
+          enqueuedAt: Date.now(),
+        });
+
+        logger.info({ deliveryId: replay.id }, 'delivery replay requested');
+        return reply.status(202).send({ deliveryId: replay.id, status: replay.status });
+      },
+    );
+  });
 
   return app;
 }
