@@ -41,13 +41,25 @@ export interface DispatcherDeps {
   random?: () => number;
 }
 
-const LOCK_TTL_SECONDS = 30;
+/**
+ * Floor for the delivery lease. The lease has to outlive one attempt with
+ * slack, otherwise a slow receiver outlives its own lock: the key expires, a
+ * second worker acquires it, and the same delivery is sent twice concurrently.
+ * `DELIVERY_TIMEOUT_MS` is configurable, so the TTL is derived from it rather
+ * than pinned to a constant that only fits the default 5s timeout.
+ */
+const MIN_LOCK_TTL_SECONDS = 30;
 
 export class Dispatcher {
   constructor(private readonly deps: DispatcherDeps) {}
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  private lockTtlSeconds(): number {
+    const attemptSeconds = Math.ceil(this.deps.deliveryTimeoutMs / 1000);
+    return Math.max(MIN_LOCK_TTL_SECONDS, attemptSeconds * 2);
   }
 
   async process(job: DeliveryJob): Promise<ProcessOutcome> {
@@ -58,7 +70,7 @@ export class Dispatcher {
     if (delivery.status === 'delivered' || delivery.status === 'dead') return 'skipped';
 
     const lockKey = `lock:delivery:${delivery.id}`;
-    const acquired = await locks.setIfAbsent(lockKey, '1', LOCK_TTL_SECONDS);
+    const acquired = await locks.setIfAbsent(lockKey, '1', this.lockTtlSeconds());
     if (!acquired) return 'skipped';
 
     try {

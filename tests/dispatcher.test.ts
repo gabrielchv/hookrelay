@@ -173,6 +173,20 @@ describe('Dispatcher', () => {
     await expect(h.dispatcher.process(makeJob({ deliveryId: 'nope' }))).resolves.toBe('skipped');
   });
 
+  it('sizes the lease to outlive the configured request timeout', async () => {
+    // A 90s timeout with the old fixed 30s lease meant the key expired while
+    // the first worker was still waiting, letting a second worker send the
+    // same delivery concurrently.
+    const h = harness([{ ok: true, statusCode: 200, error: null, durationMs: 1 }], {
+      timeoutMs: 90_000,
+    });
+    await h.deliveries.create(delivery);
+
+    await h.dispatcher.process(makeJob());
+
+    expect(h.locks.ttls.get(`lock:delivery:${delivery.id}`)).toBeGreaterThanOrEqual(180);
+  });
+
   it('passes the configured delivery timeout to the client', async () => {
     const h = harness([{ ok: true, statusCode: 200, error: null, durationMs: 1 }], {
       timeoutMs: 1234,

@@ -14,10 +14,13 @@ import type { Delivery, DeliveryJob, Endpoint } from '../../src/types.js';
 
 export class MemoryKeyValueStore implements KeyValueStore {
   private readonly map = new Map<string, string>();
+  /** TTL of every key that was written with one, so tests can assert on it. */
+  readonly ttls = new Map<string, number>();
 
-  async setIfAbsent(key: string, value: string, _ttlSeconds?: number): Promise<boolean> {
+  async setIfAbsent(key: string, value: string, ttlSeconds?: number): Promise<boolean> {
     if (this.map.has(key)) return false;
     this.map.set(key, value);
+    if (ttlSeconds !== undefined) this.ttls.set(key, ttlSeconds);
     return true;
   }
 
@@ -25,8 +28,9 @@ export class MemoryKeyValueStore implements KeyValueStore {
     return this.map.get(key) ?? null;
   }
 
-  async set(key: string, value: string, _ttlSeconds?: number): Promise<void> {
+  async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
     this.map.set(key, value);
+    if (ttlSeconds !== undefined) this.ttls.set(key, ttlSeconds);
   }
 
   async del(key: string): Promise<void> {
