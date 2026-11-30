@@ -141,6 +141,23 @@ describe('POST /v1/endpoints', () => {
     for (const endpoint of endpoints) expect(endpoint.secret).toBeUndefined();
   });
 
+  it('bounds and de-duplicates the subscription list', async () => {
+    const h = await withApp();
+
+    const tooMany = await registerEndpoint(h, {
+      url: 'https://a.test/hook',
+      eventTypes: Array.from({ length: 51 }, (_, index) => `event.${index}`),
+    });
+    expect(tooMany.statusCode).toBe(400);
+
+    const deduped = await registerEndpoint(h, {
+      url: 'https://b.test/hook',
+      eventTypes: ['order.created', 'order.created', '*'],
+    });
+    expect(deduped.statusCode).toBe(201);
+    expect(deduped.json().eventTypes).toEqual(['order.created', '*']);
+  });
+
   it('deactivates an endpoint, idempotently, and keeps it listed', async () => {
     const h = await withApp();
     const created = await registerEndpoint(h);

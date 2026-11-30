@@ -34,7 +34,16 @@ function endpointSchema(allowPrivate: boolean) {
           });
         }
       }),
-    eventTypes: z.array(z.string().min(1).max(128)).min(1).default(['*']),
+    // Bounded and de-duplicated: one event fans out to every subscription, so
+    // an unbounded list is an amplification knob a caller controls. A duplicate
+    // entry would only make the stored record misleading, not the fan-out
+    // wider (the filter is an `includes`), hence the transform.
+    eventTypes: z
+      .array(z.string().min(1).max(128))
+      .min(1)
+      .max(50)
+      .default(['*'])
+      .transform((types) => [...new Set(types)]),
     secret: z.string().min(16).max(256).optional(),
   });
 }
