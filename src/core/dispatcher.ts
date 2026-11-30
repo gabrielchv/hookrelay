@@ -13,6 +13,7 @@
  * stable X-Hookrelay-Delivery header and should deduplicate on it. See
  * docs/architecture.md for why exactly-once is not on the menu.
  */
+import { randomUUID } from 'node:crypto';
 import { nextDelayMs, type BackoffPolicy } from './backoff.js';
 import type {
   DeliveryClient,
@@ -70,7 +71,12 @@ export class Dispatcher {
     if (delivery.status === 'delivered' || delivery.status === 'dead') return 'skipped';
 
     const lockKey = `lock:delivery:${delivery.id}`;
-    const acquired = await locks.setIfAbsent(lockKey, '1', this.lockTtlSeconds());
+    // The token identifies *this* attempt. Only its holder may release the
+    // key: by the time the handler finishes, the TTL may have expired and a
+    // second worker may own the lease. Deleting unconditionally would then
+    // strip that worker's lock and let a third send the delivery too.
+    const lockToken = randomUUID();
+    const acquired = await locks.setIfAbsent(lockKey, lockToken, this.lockTtlSeconds());
     if (!acquired) return 'skipped';
 
     try {
@@ -150,7 +156,7 @@ export class Dispatcher {
       await scheduler.schedule(delivery.id, nextAttemptAt);
       return 'retried';
     } finally {
-      await locks.del(lockKey);
+      await locks.delIfValue(lockKey, lockToken);
     }
   }
 

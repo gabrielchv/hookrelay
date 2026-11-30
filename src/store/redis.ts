@@ -29,6 +29,13 @@ end
 return 0
 `;
 
+const RELEASE_IF_OWNED_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
+
 const POP_DUE_SCRIPT = `
 local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
 if #ids == 0 then
@@ -71,6 +78,16 @@ export class RedisKeyValueStore implements KeyValueStore {
 
   async del(key: string): Promise<void> {
     await this.redis.del(key);
+  }
+
+  async delIfValue(key: string, value: string): Promise<boolean> {
+    const result = (await this.redis.eval(
+      RELEASE_IF_OWNED_SCRIPT,
+      1,
+      key,
+      value,
+    )) as number;
+    return result === 1;
   }
 }
 

@@ -36,6 +36,12 @@ export class MemoryKeyValueStore implements KeyValueStore {
   async del(key: string): Promise<void> {
     this.map.delete(key);
   }
+
+  async delIfValue(key: string, value: string): Promise<boolean> {
+    if (this.map.get(key) !== value) return false;
+    this.map.delete(key);
+    return true;
+  }
 }
 
 export class MemoryEndpointRepo implements EndpointRepo {

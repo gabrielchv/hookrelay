@@ -23,6 +23,14 @@ export interface KeyValueStore {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlSeconds: number): Promise<void>;
   del(key: string): Promise<void>;
+  /**
+   * Deletes `key` only when it still holds `value`, and reports whether it did.
+   *
+   * A lease has to be released by the holder alone: if the TTL expired and a
+   * second worker acquired the key, an unconditional DEL from the first worker
+   * would hand the delivery to a third one while the second is still sending.
+   */
+  delIfValue(key: string, value: string): Promise<boolean>;
 }
 
 export interface RateLimiter {

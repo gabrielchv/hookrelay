@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Dispatcher } from '../src/core/dispatcher.js';
 import { HttpDeliveryClient } from '../src/delivery/client.js';
-import type { DeliveryResult } from '../src/ports.js';
+import type { DeliveryClient, DeliveryResult } from '../src/ports.js';
 import type { Delivery, Endpoint } from '../src/types.js';
 import {
   AlwaysAllowLimiter,
@@ -24,18 +24,23 @@ interface Harness {
   endpoints: MemoryEndpointRepo;
   locks: MemoryKeyValueStore;
   scheduler: MemoryScheduler;
-  client: ScriptedDeliveryClient;
+  client: DeliveryClient;
 }
 
 function harness(
   results: DeliveryResult[],
-  options: { limiter?: 'allow' | 'deny'; endpoint?: Endpoint; timeoutMs?: number } = {},
+  options: {
+    limiter?: 'allow' | 'deny';
+    endpoint?: Endpoint;
+    timeoutMs?: number;
+    client?: DeliveryClient;
+  } = {},
 ): Harness {
   const deliveries = new MemoryDeliveryRepo();
   const endpoints = new MemoryEndpointRepo();
   const locks = new MemoryKeyValueStore();
   const scheduler = new MemoryScheduler();
-  const client = new ScriptedDeliveryClient(results);
+  const client = options.client ?? new ScriptedDeliveryClient(results);
   const endpoint = options.endpoint ?? makeEndpoint();
 
   void endpoints.create(endpoint);
@@ -76,7 +81,7 @@ describe('Dispatcher', () => {
     expect(stored?.nextAttemptAt).toBeNull();
     expect(stored?.lastError).toBeNull();
     expect(h.scheduler.scheduled.size).toBe(0);
-    expect(h.client.requests[0]?.url).toBe(delivery.url);
+    expect((h.client as ScriptedDeliveryClient).requests[0]?.url).toBe(delivery.url);
   });
 
   it('schedules a retry with backoff on a 5xx', async () => {
@@ -123,8 +128,28 @@ describe('Dispatcher', () => {
     await h.locks.setIfAbsent(`lock:delivery:${delivery.id}`, '1', 30);
 
     await expect(h.dispatcher.process(makeJob())).resolves.toBe('skipped');
-    expect(h.client.requests).toHaveLength(0);
+    expect((h.client as ScriptedDeliveryClient).requests).toHaveLength(0);
     expect((await h.deliveries.get(delivery.id))?.status).toBe('queued');
+  });
+
+  it('never releases a lease that another worker re-acquired', async () => {
+    const lockKey = `lock:delivery:${delivery.id}`;
+    const h = harness([], {
+      client: {
+        async send() {
+          // The TTL expired while this attempt was in flight and a second
+          // worker took the lease. Our release must not evict its lock.
+          await h.locks.del(lockKey);
+          await h.locks.setIfAbsent(lockKey, 'other-worker', 30);
+          return { ok: true, statusCode: 200, error: null, durationMs: 1 };
+        },
+      },
+    });
+    await h.deliveries.create(delivery);
+
+    await expect(h.dispatcher.process(makeJob())).resolves.toBe('delivered');
+
+    expect(await h.locks.get(lockKey)).toBe('other-worker');
   });
 
   it('releases the lease after processing, so a retry can proceed', async () => {
@@ -146,7 +171,7 @@ describe('Dispatcher', () => {
     expect(stored?.status).toBe('queued');
     expect(stored?.attempts).toBe(0);
     expect(h.scheduler.scheduled.size).toBe(1);
-    expect(h.client.requests).toHaveLength(0);
+    expect((h.client as ScriptedDeliveryClient).requests).toHaveLength(0);
   });
 
   it('kills a delivery whose endpoint was deactivated', async () => {
@@ -165,7 +190,7 @@ describe('Dispatcher', () => {
     await h.deliveries.create(makeDelivery({ status: 'delivered' }));
 
     await expect(h.dispatcher.process(makeJob())).resolves.toBe('skipped');
-    expect(h.client.requests).toHaveLength(0);
+    expect((h.client as ScriptedDeliveryClient).requests).toHaveLength(0);
   });
 
   it('skips unknown deliveries instead of throwing', async () => {
@@ -195,7 +220,7 @@ describe('Dispatcher', () => {
 
     await h.dispatcher.process(makeJob());
 
-    expect(h.client.requests[0]?.timeoutMs).toBe(1234);
+    expect((h.client as ScriptedDeliveryClient).requests[0]?.timeoutMs).toBe(1234);
   });
 
   it('dead-letters a permanent failure on the first attempt', async () => {
