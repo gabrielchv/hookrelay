@@ -55,6 +55,18 @@ export interface ApiDeps {
   ping: () => Promise<boolean>;
 }
 
+/**
+ * How long an `in_progress` idempotency claim is honoured before a retry may
+ * take over.
+ *
+ * The claim has to be a lease, not the full result window. If the process dies
+ * between claiming the key and storing the result — a deploy, an OOM kill, a
+ * DynamoDB timeout — the caller's retry would otherwise receive 409 for a full
+ * day with no way to make progress. A minute is long enough to cover a slow
+ * fan-out and short enough that a crashed attempt heals itself.
+ */
+const IDEMPOTENCY_LEASE_SECONDS = 60;
+
 function publicEndpoint(endpoint: Endpoint) {
   const { secret: _secret, ...rest } = endpoint;
   return rest;
@@ -155,7 +167,8 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
     const idemKey = `idem:${idempotencyKey}`;
     const resultKey = `${idemKey}:result`;
 
-    const acquired = await kv.setIfAbsent(idemKey, 'in_progress', config.IDEMPOTENCY_TTL_SEC);
+    const leaseSeconds = Math.min(IDEMPOTENCY_LEASE_SECONDS, config.IDEMPOTENCY_TTL_SEC);
+    const acquired = await kv.setIfAbsent(idemKey, 'in_progress', leaseSeconds);
     if (!acquired) {
       const cached = await kv.get(resultKey);
       if (cached) {
@@ -257,6 +270,10 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
       };
 
       await kv.set(resultKey, JSON.stringify(response), config.IDEMPOTENCY_TTL_SEC);
+      // Promote the lease to a completed claim with the full window, so a retry
+      // after the lease lapses replays the stored result instead of creating a
+      // second event.
+      await kv.set(idemKey, 'done', config.IDEMPOTENCY_TTL_SEC);
       logger.info(
         { eventId: event.id, type: event.type, deliveries: created.length },
         'event accepted',

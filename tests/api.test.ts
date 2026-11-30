@@ -16,6 +16,7 @@ interface Harness {
   app: FastifyInstance;
   endpoints: MemoryEndpointRepo;
   deliveries: MemoryDeliveryRepo;
+  kv: MemoryKeyValueStore;
   broker: RecordingBroker;
 }
 
@@ -23,16 +24,17 @@ function harness(env: NodeJS.ProcessEnv = {}): Harness {
   const endpoints = new MemoryEndpointRepo();
   const deliveries = new MemoryDeliveryRepo();
   const broker = new RecordingBroker();
+  const kv = new MemoryKeyValueStore();
   const app = buildServer({
     config: loadConfig(env),
     endpoints,
     deliveries,
-    kv: new MemoryKeyValueStore(),
+    kv,
     broker,
     logger,
     ping: async () => true,
   });
-  return { app, endpoints, deliveries, broker };
+  return { app, endpoints, deliveries, kv, broker };
 }
 
 let current: Harness | null = null;
@@ -185,6 +187,26 @@ describe('POST /v1/events', () => {
     expect(second.json().deliveries).toEqual(first.json().deliveries);
     expect(h.broker.published).toHaveLength(1);
     expect(h.deliveries.items.size).toBe(1);
+  });
+
+  it('claims an idempotency key on a short lease, then extends it on success', async () => {
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    const response = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'lease-key' },
+      payload: { type: 'order.created', data: {} },
+    });
+    expect(response.statusCode).toBe(202);
+
+    const writes = h.kv.ttlHistory.filter((write) => write.key === 'idem:lease-key');
+    // The claim must be a lease, so a crashed request does not block retries
+    // for the whole result window.
+    expect(writes[0]!.ttl).toBeLessThanOrEqual(60);
+    // Once the event exists, the claim has to survive as long as its result.
+    expect(writes.at(-1)!.ttl).toBe(86_400);
   });
 
   it('accepts an event with no matching subscribers', async () => {

@@ -16,11 +16,16 @@ export class MemoryKeyValueStore implements KeyValueStore {
   private readonly map = new Map<string, string>();
   /** TTL of every key that was written with one, so tests can assert on it. */
   readonly ttls = new Map<string, number>();
+  /** Every TTL write, in order, for assertions about lease-then-extend flows. */
+  readonly ttlHistory: Array<{ key: string; ttl: number }> = [];
 
   async setIfAbsent(key: string, value: string, ttlSeconds?: number): Promise<boolean> {
     if (this.map.has(key)) return false;
     this.map.set(key, value);
-    if (ttlSeconds !== undefined) this.ttls.set(key, ttlSeconds);
+    if (ttlSeconds !== undefined) {
+      this.ttls.set(key, ttlSeconds);
+      this.ttlHistory.push({ key, ttl: ttlSeconds });
+    }
     return true;
   }
 
@@ -30,7 +35,10 @@ export class MemoryKeyValueStore implements KeyValueStore {
 
   async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
     this.map.set(key, value);
-    if (ttlSeconds !== undefined) this.ttls.set(key, ttlSeconds);
+    if (ttlSeconds !== undefined) {
+      this.ttls.set(key, ttlSeconds);
+      this.ttlHistory.push({ key, ttl: ttlSeconds });
+    }
   }
 
   async del(key: string): Promise<void> {
