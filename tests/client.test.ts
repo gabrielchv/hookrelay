@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { HttpDeliveryClient } from '../src/delivery/client.js';
+import { HttpDeliveryClient, isPermanentHttpStatus } from '../src/delivery/client.js';
 import { createGuardedLookup } from '../src/core/url-guard.js';
 import { ATTEMPT_HEADER, DELIVERY_HEADER, SIGNATURE_HEADER, verifySignature } from '../src/core/signature.js';
 import type { DeliveryRequest } from '../src/ports.js';
@@ -167,7 +167,7 @@ describe('HttpDeliveryClient', () => {
     const client = new HttpDeliveryClient({ allowPrivateEndpoints: true });
     const result = await client.send(request(`http://127.0.0.1:${receiver.port}/hook`));
 
-    expect(result).toMatchObject({ ok: false, statusCode: 302 });
+    expect(result).toMatchObject({ ok: false, statusCode: 302, permanent: true });
     expect(target.received).toHaveLength(0);
   });
 
@@ -183,5 +183,22 @@ describe('HttpDeliveryClient', () => {
     expect(result.statusCode).toBeNull();
     expect(result.error).toMatch(/timed out after 150ms/);
     expect(result.permanent).toBeUndefined();
+  });
+
+  it('dead-letters a 404 instead of retrying it four more times', async () => {
+    const receiver = await startReceiver((_request, response) => {
+      response.writeHead(404).end('no such hook');
+    });
+
+    const client = new HttpDeliveryClient({ allowPrivateEndpoints: true });
+    const result = await client.send(request(`http://127.0.0.1:${receiver.port}/hook`));
+
+    expect(result).toMatchObject({ ok: false, statusCode: 404, permanent: true });
+  });
+
+  it('keeps 408, 425 and 429 retryable', async () => {
+    for (const statusCode of [408, 425, 429]) {
+      expect(isPermanentHttpStatus(statusCode)).toBe(false);
+    }
   });
 });

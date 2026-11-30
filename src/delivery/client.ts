@@ -28,6 +28,27 @@ import {
 } from '../core/url-guard.js';
 import type { DeliveryClient, DeliveryRequest, DeliveryResult } from '../ports.js';
 
+/**
+ * Status codes that retrying cannot fix.
+ *
+ * A 5xx is the receiver saying "try later". A 4xx is the receiver saying "this
+ * request is wrong": the payload, path, auth or content type will be just as
+ * wrong on the next attempt, so spending the remaining attempts only delays
+ * the dead-letter and keeps a worker busy. The exceptions are the three 4xx
+ * codes that explicitly mean *later*: 408 (request timeout), 425 (too early)
+ * and 429 (rate limited).
+ *
+ * `http.request` never follows redirects, so a 3xx is a configuration mistake
+ * on the receiver side (an http->https upgrade, a moved path) that also cannot
+ * resolve itself.
+ */
+export function isPermanentHttpStatus(statusCode: number | null): boolean {
+  if (statusCode === null) return false;
+  if (statusCode >= 300 && statusCode < 400) return true;
+  if (statusCode === 408 || statusCode === 425 || statusCode === 429) return false;
+  return statusCode >= 400 && statusCode < 500;
+}
+
 export interface HttpDeliveryClientOptions {
   /** Allow deliveries to loopback/private/link-local addresses. Off by default. */
   allowPrivateEndpoints?: boolean;
@@ -127,11 +148,15 @@ export class HttpDeliveryClient implements DeliveryClient {
           const statusCode = response.statusCode ?? null;
           // Drain so the socket can be reused; we do not interpret the body.
           response.resume();
+          const ok = statusCode !== null && statusCode >= 200 && statusCode < 300;
           finish({
-            ok: statusCode !== null && statusCode >= 200 && statusCode < 300,
+            ok,
             statusCode,
             error: null,
             durationMs: Date.now() - startedAt,
+            // Tell the dispatcher not to spend the remaining attempts on a
+            // request the receiver has already rejected as malformed.
+            ...(ok || !isPermanentHttpStatus(statusCode) ? {} : { permanent: true }),
           });
         });
       } catch (error) {
