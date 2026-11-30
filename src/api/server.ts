@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { z, ZodError } from 'zod';
 import type { Config } from '../config.js';
@@ -66,6 +66,20 @@ export interface ApiDeps {
  * fan-out and short enough that a crashed attempt heals itself.
  */
 const IDEMPOTENCY_LEASE_SECONDS = 60;
+
+/**
+ * Hash of the request body an Idempotency-Key was first used with.
+ *
+ * A key is a promise: "this key stands for this request". If the same key
+ * arrives with a different body, one of the two is a bug in the caller, and
+ * answering 200 with the first result would silently drop the second event.
+ * The fingerprint is stored next to the claim so that mismatch is caught.
+ */
+function fingerprintOf(input: { type: string; data?: unknown }): string {
+  return createHash('sha256')
+    .update(JSON.stringify({ type: input.type, data: input.data ?? null }))
+    .digest('hex');
+}
 
 function publicEndpoint(endpoint: Endpoint) {
   const { secret: _secret, ...rest } = endpoint;
@@ -167,9 +181,23 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
     const idemKey = `idem:${idempotencyKey}`;
     const resultKey = `${idemKey}:result`;
 
+    const fingerprint = fingerprintOf(input);
     const leaseSeconds = Math.min(IDEMPOTENCY_LEASE_SECONDS, config.IDEMPOTENCY_TTL_SEC);
-    const acquired = await kv.setIfAbsent(idemKey, 'in_progress', leaseSeconds);
+    const acquired = await kv.setIfAbsent(
+      idemKey,
+      `in_progress:${fingerprint}`,
+      leaseSeconds,
+    );
     if (!acquired) {
+      const claim = await kv.get(idemKey);
+      if (claim && !claim.endsWith(`:${fingerprint}`)) {
+        return reply.status(422).send({
+          error: 'idempotency_key_reused',
+          message:
+            'This Idempotency-Key was already used with a different request body.',
+        });
+      }
+
       const cached = await kv.get(resultKey);
       if (cached) {
         return reply.status(200).send(JSON.parse(cached));
@@ -273,7 +301,7 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
       // Promote the lease to a completed claim with the full window, so a retry
       // after the lease lapses replays the stored result instead of creating a
       // second event.
-      await kv.set(idemKey, 'done', config.IDEMPOTENCY_TTL_SEC);
+      await kv.set(idemKey, `done:${fingerprint}`, config.IDEMPOTENCY_TTL_SEC);
       logger.info(
         { eventId: event.id, type: event.type, deliveries: created.length },
         'event accepted',

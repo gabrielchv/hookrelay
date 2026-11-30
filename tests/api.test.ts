@@ -189,6 +189,32 @@ describe('POST /v1/events', () => {
     expect(h.deliveries.items.size).toBe(1);
   });
 
+  it('refuses to reuse an idempotency key for a different payload', async () => {
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    const first = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'confused-key' },
+      payload: { type: 'order.created', data: { orderId: 'ord_1' } },
+    });
+    expect(first.statusCode).toBe(202);
+
+    const second = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'confused-key' },
+      payload: { type: 'order.created', data: { orderId: 'ord_2' } },
+    });
+
+    expect(second.statusCode).toBe(422);
+    expect(second.json().error).toBe('idempotency_key_reused');
+    // The second event must not have been accepted silently.
+    expect(h.deliveries.items.size).toBe(1);
+    expect(h.broker.published).toHaveLength(1);
+  });
+
   it('claims an idempotency key on a short lease, then extends it on success', async () => {
     const h = await withApp();
     await registerEndpoint(h);
