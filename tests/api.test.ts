@@ -124,6 +124,49 @@ describe('POST /v1/endpoints', () => {
     expect(response.statusCode).toBe(201);
   });
 
+  it('lists endpoints without ever exposing their secrets', async () => {
+    const h = await withApp();
+    await registerEndpoint(h, { url: 'https://a.test/hook', eventTypes: ['*'] });
+    await registerEndpoint(h, { url: 'https://b.test/hook', eventTypes: ['*'] });
+
+    const response = await h.app.inject({ method: 'GET', url: '/v1/endpoints' });
+
+    expect(response.statusCode).toBe(200);
+    const { endpoints } = response.json();
+    expect(endpoints).toHaveLength(2);
+    expect(endpoints.map((endpoint: { url: string }) => endpoint.url).sort()).toEqual([
+      'https://a.test/hook',
+      'https://b.test/hook',
+    ]);
+    for (const endpoint of endpoints) expect(endpoint.secret).toBeUndefined();
+  });
+
+  it('deactivates an endpoint, idempotently, and keeps it listed', async () => {
+    const h = await withApp();
+    const created = await registerEndpoint(h);
+    const id = created.json().id;
+
+    const first = await h.app.inject({ method: 'DELETE', url: `/v1/endpoints/${id}` });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().active).toBe(false);
+    expect(first.json().secret).toBeUndefined();
+
+    const again = await h.app.inject({ method: 'DELETE', url: `/v1/endpoints/${id}` });
+    expect(again.statusCode).toBe(200);
+    expect(again.json().active).toBe(false);
+
+    expect((await h.endpoints.get(id))?.active).toBe(false);
+    const fetched = await h.app.inject({ method: 'GET', url: `/v1/endpoints/${id}` });
+    expect(fetched.statusCode).toBe(200);
+    expect(fetched.json().active).toBe(false);
+  });
+
+  it('404s a deactivation for an unknown endpoint', async () => {
+    const h = await withApp();
+    const response = await h.app.inject({ method: 'DELETE', url: '/v1/endpoints/missing' });
+    expect(response.statusCode).toBe(404);
+  });
+
   it('404s an unknown endpoint', async () => {
     const h = await withApp();
     const response = await h.app.inject({ method: 'GET', url: '/v1/endpoints/missing' });

@@ -167,6 +167,31 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
       return publicEndpoint(endpoint);
     });
 
+    v1.get('/v1/endpoints', async () => {
+      const all = await endpoints.listAll();
+      return { endpoints: all.map(publicEndpoint) };
+    });
+
+    /**
+     * Deactivates rather than deletes: deliveries already recorded keep their
+     * endpoint id, and the dispatcher dead-letters anything still in flight for
+     * an inactive endpoint instead of sending to a receiver that asked to stop.
+     */
+    v1.delete<{ Params: { id: string } }>('/v1/endpoints/:id', async (request, reply) => {
+      const endpoint = await endpoints.get(request.params.id);
+      if (!endpoint) return reply.status(404).send({ error: 'endpoint_not_found' });
+
+      if (endpoint.active) {
+        const deactivated: Endpoint = { ...endpoint, active: false };
+        await endpoints.update(deactivated);
+        logger.info({ endpointId: deactivated.id }, 'endpoint deactivated');
+        return publicEndpoint(deactivated);
+      }
+
+      // Idempotent: asking twice is not an error.
+      return publicEndpoint(endpoint);
+    });
+
     v1.post('/v1/events', async (request, reply) => {
       const idempotencyKey = request.headers['idempotency-key'];
       if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0) {

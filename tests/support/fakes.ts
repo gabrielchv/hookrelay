@@ -66,6 +66,10 @@ export class MemoryEndpointRepo implements EndpointRepo {
   async listAll(): Promise<Endpoint[]> {
     return [...this.items.values()];
   }
+
+  async update(endpoint: Endpoint): Promise<void> {
+    this.items.set(endpoint.id, { ...endpoint });
+  }
 }
 
 export class MemoryDeliveryRepo implements DeliveryRepo {

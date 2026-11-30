@@ -60,6 +60,18 @@ export class DynamoEndpointRepo implements EndpointRepo {
     return (result.Item as Endpoint | undefined) ?? null;
   }
 
+  async update(endpoint: Endpoint): Promise<void> {
+    await this.client.send(
+      new PutCommand({
+        TableName: this.table,
+        Item: endpoint,
+        // A deactivation must not resurrect an id that was deleted out from
+        // under the caller; make that a failed write rather than a new row.
+        ConditionExpression: 'attribute_exists(id)',
+      }),
+    );
+  }
+
   async listAll(): Promise<Endpoint[]> {
     const endpoints: Endpoint[] = [];
     let ExclusiveStartKey: Record<string, unknown> | undefined;

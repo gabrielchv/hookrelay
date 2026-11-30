@@ -9,6 +9,8 @@ export interface EndpointRepo {
   create(endpoint: Endpoint): Promise<void>;
   get(id: string): Promise<Endpoint | null>;
   listAll(): Promise<Endpoint[]>;
+  /** Replaces an existing endpoint. Used to deactivate one without deleting history. */
+  update(endpoint: Endpoint): Promise<void>;
 }
 
 export interface DeliveryRepo {
