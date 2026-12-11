@@ -428,6 +428,90 @@ describe('deliveries', () => {
   });
 });
 
+describe('idempotency claim ownership', () => {
+  /**
+   * Force the request down the outer `catch` rather than the per-delivery one.
+   * A broker failure is handled per delivery and the request still succeeds, so
+   * failing the *row creation* is what exercises the release path.
+   */
+  function failDeliveryCreate(h: Harness): void {
+    h.deliveries.create = async () => {
+      throw new Error('dynamo unavailable');
+    };
+  }
+
+  it('releases its own claim after a failed fan-out', async () => {
+    const h = await withApp();
+    await registerEndpoint(h);
+    failDeliveryCreate(h);
+
+    await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'own-claim' },
+      payload: { type: 'order.created', data: {} },
+    });
+
+    expect(await h.kv.get('idem:own-claim')).toBeNull();
+  });
+
+  it('does not delete a claim another request took while this one ran', async () => {
+    // The claim is a short lease and a fan-out can outlast it. If the lease
+    // lapses and a second request acquires the same key, an unconditional DEL
+    // from the first request would delete *that* claim and let a third fan-out
+    // start — three sets of deliveries for one event.
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    h.deliveries.create = async () => {
+      // A competing request acquired the key after this request's lease lapsed,
+      // and this request then fails.
+      await h.kv.set('idem:takeover', 'in_progress:someone-else');
+      throw new Error('dynamo unavailable');
+    };
+
+    await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'takeover' },
+      payload: { type: 'order.created', data: {} },
+    });
+
+    expect(await h.kv.get('idem:takeover')).toBe('in_progress:someone-else');
+  });
+
+  it('does not promote a claim it no longer holds to done', async () => {
+    // The success path promoted the claim with a plain `set`. If the lease had
+    // lapsed and another request held the key, that marked its in-progress work
+    // complete with a result built from this request's deliveries — and a wrong
+    // `done:` claim is replayed as if it were the answer, whereas a stale
+    // `in_progress:` one merely expires.
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    const key = 'idem:promote';
+    const originalPublish = h.broker.publish.bind(h.broker);
+    let swapped = false;
+    h.broker.publish = async (job) => {
+      if (!swapped) {
+        swapped = true;
+        await h.kv.set(key, 'in_progress:someone-else');
+      }
+      return originalPublish(job);
+    };
+
+    const response = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'promote' },
+      payload: { type: 'order.created', data: {} },
+    });
+
+    expect(response.statusCode).toBe(202);
+    expect(await h.kv.get(key)).toBe('in_progress:someone-else');
+  });
+});
+
 describe('GET /healthz', () => {
   it('reports ok when redis answers', async () => {
     const h = await withApp();

@@ -337,7 +337,24 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
         // Promote the lease to a completed claim with the full window, so a retry
         // after the lease lapses replays the stored result instead of creating a
         // second event.
-        await kv.set(idemKey, `done:${fingerprint}`, config.IDEMPOTENCY_TTL_SEC);
+        //
+        // Guarded by the same ownership check: if the lease lapsed mid-fan-out and
+        // another request took the key, promoting it here would mark *its*
+        // in-progress work as complete with a result built from this request's
+        // deliveries. A stale `in_progress:` claim is recoverable — the lease
+        // expires and a retry re-runs — whereas a wrong `done:` claim is replayed
+        // as if it were the answer.
+        //
+        // Composed from two atomic primitives rather than a single compare-and-set,
+        // because the store exports none: release the claim only if it is still
+        // ours, then re-take it as `done` only if nobody else has. If a competing
+        // request acquired the key in the gap, `setIfAbsent` refuses and its own
+        // `in_progress` claim survives; if nobody did, the `done` claim lands. Both
+        // interleavings are safe, which a plain `set` would not be.
+        const released = await kv.delIfValue(idemKey, `in_progress:${fingerprint}`);
+        if (released) {
+          await kv.setIfAbsent(idemKey, `done:${fingerprint}`, config.IDEMPOTENCY_TTL_SEC);
+        }
         logger.info(
           { eventId: event.id, type: event.type, deliveries: created.length },
           'event accepted',
@@ -345,7 +362,17 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
         return reply.status(202).send(response);
       } catch (error) {
         // Do not poison the idempotency key: the caller must be able to retry.
-        await kv.del(idemKey);
+        //
+        // Released only if this request still holds the claim. The claim is a
+        // short lease, and a fan-out can outlast it — a cold start that waits on
+        // `createTopics` plus a sequential create-and-publish per target is
+        // enough. If the lease lapsed and a second request acquired the same key,
+        // an unconditional DEL from this one would delete *that* request's claim
+        // and let a third fan-out start. Three sets of deliveries, one event.
+        //
+        // `delIfValue` is the primitive the dispatcher already uses for its own
+        // lock, for exactly this reason; the API path never adopted it.
+        await kv.delIfValue(idemKey, `in_progress:${fingerprint}`);
         throw error;
       }
     });
