@@ -357,6 +357,70 @@ describe('deliveries', () => {
     expect(h.broker.published).toHaveLength(2);
   });
 
+  it('leaves a dead delivery unchanged when the replay cannot be enqueued', async () => {
+    // The regression: replay cleared the row to `queued` (wiping `lastError`)
+    // and then published with no error handling. A broker rejection returned 500
+    // and left a row that was `queued` with no message behind it and no record of
+    // why it had failed — stranded forever, and looking healthy.
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    const created = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'replay-broker-down' },
+      payload: { type: 'order.created', data: {} },
+    });
+    const deliveryId = created.json().deliveries[0].id;
+
+    const stored = h.deliveries.items.get(deliveryId);
+    if (!stored) throw new Error('delivery missing');
+    h.deliveries.items.set(deliveryId, {
+      ...stored,
+      status: 'dead',
+      attempts: 3,
+      lastError: 'connect ECONNREFUSED',
+    });
+
+    h.broker.failNextPublish = new Error('kafka producer unavailable');
+    const replay = await h.app.inject({
+      method: 'POST',
+      url: `/v1/deliveries/${deliveryId}/replay`,
+    });
+
+    expect(replay.statusCode).toBe(503);
+    expect(replay.json().error).toBe('broker_unavailable');
+
+    const after = h.deliveries.items.get(deliveryId);
+    expect(after?.status).toBe('dead');
+    expect(after?.attempts).toBe(3);
+    expect(after?.lastError).toBe('connect ECONNREFUSED');
+  });
+
+  it('refuses to replay a delivery that is already queued', async () => {
+    // Resetting a `queued` row to `queued` with `attempts: 0` races the
+    // dispatcher's own write and can resurrect a delivery it is finishing.
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    const created = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'replay-in-flight' },
+      payload: { type: 'order.created', data: {} },
+    });
+    const deliveryId = created.json().deliveries[0].id;
+
+    const replay = await h.app.inject({
+      method: 'POST',
+      url: `/v1/deliveries/${deliveryId}/replay`,
+    });
+
+    expect(replay.statusCode).toBe(409);
+    expect(replay.json().error).toBe('delivery_in_flight');
+    expect(h.deliveries.items.get(deliveryId)?.status).toBe('queued');
+  });
+
   it('404s an unknown delivery', async () => {
     const h = await withApp();
     const response = await h.app.inject({ method: 'GET', url: '/v1/deliveries/missing' });

@@ -146,8 +146,15 @@ export class ScriptedDeliveryClient implements DeliveryClient {
 export class RecordingBroker implements Broker {
   readonly published: DeliveryJob[] = [];
   handler: JobHandler | null = null;
+  /** When set, the next publish throws this instead of recording. */
+  failNextPublish: Error | null = null;
 
   async publish(job: DeliveryJob): Promise<void> {
+    if (this.failNextPublish) {
+      const error = this.failNextPublish;
+      this.failNextPublish = null;
+      throw error;
+    }
     this.published.push(job);
   }
 

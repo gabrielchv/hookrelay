@@ -364,6 +364,46 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
         if (delivery.status === 'delivered') {
           return reply.status(409).send({ error: 'delivery_already_delivered' });
         }
+        // A `queued` row is either waiting in the broker or being attempted right
+        // now. Resetting it to `queued` with `attempts: 0` races the dispatcher's
+        // own write and can resurrect a row it is about to finish, so an
+        // in-flight delivery is refused rather than restarted underneath it.
+        if (delivery.status === 'queued') {
+          return reply.status(409).send({
+            error: 'delivery_in_flight',
+            message: 'This delivery is already queued or being attempted.',
+          });
+        }
+
+        // Ordering matters, for the same reason it does in the fan-out above:
+        // reset the row only once the broker has accepted the message.
+        //
+        // The previous shape cleared the row to `queued` first — wiping
+        // `lastError` and `lastStatusCode` — and then published with no error
+        // handling at all. A broker rejection on replay therefore returned 500
+        // and left a row that was `queued` with no message behind it and its
+        // original failure reason erased. Nothing re-scans `queued` rows: the
+        // only scheduler is the Redis due-set, so the delivery was stranded
+        // forever, and it now *looked* healthy — the operator had lost the only
+        // evidence that it was dead.
+        //
+        // Publishing first means a rejection leaves the row exactly as it was:
+        // still `dead`, still carrying the reason, still replayable.
+        try {
+          await broker.publish({
+            deliveryId: delivery.id,
+            eventId: delivery.eventId,
+            endpointId: delivery.endpointId,
+            enqueuedAt: Date.now(),
+          });
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.error({ deliveryId: delivery.id, err: error }, 'could not enqueue replay');
+          return reply.status(503).send({
+            error: 'broker_unavailable',
+            message: `Could not enqueue the replay: ${reason}. The delivery is unchanged; retry later.`,
+          });
+        }
 
         const replay: Delivery = {
           ...delivery,
@@ -375,12 +415,6 @@ export function buildServer(deps: ApiDeps): FastifyInstance {
           updatedAt: new Date().toISOString(),
         };
         await deliveries.update(replay);
-        await broker.publish({
-          deliveryId: replay.id,
-          eventId: replay.eventId,
-          endpointId: replay.endpointId,
-          enqueuedAt: Date.now(),
-        });
 
         logger.info({ deliveryId: replay.id }, 'delivery replay requested');
         return reply.status(202).send({ deliveryId: replay.id, status: replay.status });
