@@ -164,9 +164,11 @@ describe('retry scheduler tick', () => {
     // rather than comparing to `Date.now()` at assertion time: the tick itself
     // takes time, so `scheduled > now` fails on any machine slower than the
     // interval — which is what happened in CI at 25ms.
+    // A failed republish is deferred by at least a second (not one 25ms tick),
+    // so a broker outage does not turn into a retry storm.
     const scheduledAt = scheduler.scheduled.get('d2')!;
-    expect(scheduledAt).toBeGreaterThanOrEqual(before + TICK_MS);
-    expect(scheduledAt).toBeLessThanOrEqual(Date.now() + TICK_MS);
+    expect(scheduledAt).toBeGreaterThanOrEqual(before + Math.max(TICK_MS, 1000));
+    expect(scheduledAt).toBeLessThanOrEqual(Date.now() + Math.max(TICK_MS, 1000));
 
     expect(scheduler.scheduled.has('d1')).toBe(false);
     expect(scheduler.scheduled.has('d3')).toBe(false);

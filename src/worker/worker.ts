@@ -70,9 +70,14 @@ export async function runWorker(deps: WorkerDeps): Promise<() => Promise<void>> 
             // If this also throws there is nothing left to do but surface it:
             // the tick must keep going for the other ids either way.
             try {
+              // Back off at least a second. Rescheduling one scheduler tick later
+              // (200ms by default) meant that while the broker was down every due
+              // delivery was re-popped and re-failed five times a second, each
+              // failure logging an error — a retry storm against an already
+              // failing broker.
               await deps.scheduler.schedule(
                 deliveryId,
-                Date.now() + deps.config.SCHEDULER_INTERVAL_MS,
+                Date.now() + Math.max(deps.config.SCHEDULER_INTERVAL_MS, 1000),
               );
             } catch (scheduleError) {
               deps.logger.error(
