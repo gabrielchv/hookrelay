@@ -79,6 +79,10 @@ export class Dispatcher {
     const acquired = await locks.setIfAbsent(lockKey, lockToken, this.lockTtlSeconds());
     if (!acquired) return 'skipped';
 
+    // Idempotent: called before scheduling a retry so the retry is immediately
+    // claimable, and again in the finally for every other exit.
+    const releaseLock = () => locks.delIfValue(lockKey, lockToken);
+
     try {
       const endpoint = await endpoints.get(delivery.endpointId);
       if (!endpoint || !endpoint.active) {
@@ -98,6 +102,13 @@ export class Dispatcher {
         // we are simply protecting it. Re-queue shortly after the window.
         const at = this.now() + 1000;
         await this.finish(delivery, 'queued', { nextAttemptAt: at });
+        // Release the lease before scheduling. The retry can be due 1ms from now
+        // while the lock has a 30s TTL; if the scheduler tick pops it first, the
+        // new attempt finds the lock still held, is skipped, and its broker
+        // message is acked — the delivery is left `queued` with a past
+        // `nextAttemptAt` and no schedule entry, and is lost. Releasing first
+        // makes the retry immediately claimable.
+        await releaseLock();
         await scheduler.schedule(delivery.id, at);
         return 'rate_limited';
       }
@@ -153,10 +164,11 @@ export class Dispatcher {
         lastError: result.error ?? `HTTP ${result.statusCode}`,
         nextAttemptAt,
       });
+      await releaseLock();
       await scheduler.schedule(delivery.id, nextAttemptAt);
       return 'retried';
     } finally {
-      await locks.delIfValue(lockKey, lockToken);
+      await releaseLock();
     }
   }
 

@@ -98,6 +98,30 @@ describe('Dispatcher', () => {
     expect(h.scheduler.scheduled.get(delivery.id)).toBe(stored?.nextAttemptAt);
   });
 
+  it('releases its lock before scheduling a retry, so the retry is claimable', async () => {
+    // The scheduler pops the due id and hands it straight back to the
+    // dispatcher. The lease has a 30s floor while the backoff can be 1ms, so
+    // the retry would find the lock still held, be skipped, and have its message
+    // acked — leaving the delivery queued with a past nextAttemptAt and no
+    // schedule entry. Checking the lock after `process` returns proves nothing
+    // (the finally releases it either way), so observe it *inside* schedule().
+    const h = harness([{ ok: false, statusCode: 503, error: null, durationMs: 8 }]);
+    await h.deliveries.create(delivery);
+
+    let lockHeldAtSchedule: string | null = 'not called';
+    const originalSchedule = h.scheduler.schedule.bind(h.scheduler);
+    h.scheduler.schedule = async (id, at) => {
+      lockHeldAtSchedule = await h.locks.get(`lock:delivery:${delivery.id}`);
+      return originalSchedule(id, at);
+    };
+
+    await h.dispatcher.process(makeJob());
+
+    // The lock was already released when the retry was scheduled.
+    expect(lockHeldAtSchedule).toBeNull();
+    expect(h.scheduler.scheduled.has(delivery.id)).toBe(true);
+  });
+
   it('moves to dead after the final attempt and stops retrying', async () => {
     const h = harness([{ ok: false, statusCode: 500, error: null, durationMs: 4 }]);
     await h.deliveries.create(makeDelivery({ attempts: 2, maxAttempts: 3 }));
