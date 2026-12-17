@@ -84,9 +84,23 @@ const IDEMPOTENCY_LEASE_SECONDS = 60;
  * answering 200 with the first result would silently drop the second event.
  * The fingerprint is stored next to the claim so that mismatch is caught.
  */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
 function fingerprintOf(input: { type: string; data?: unknown }): string {
+  // Canonical JSON: key order in the payload object is not part of the request.
+  // `JSON.stringify` preserved insertion order, so the same event with its keys
+  // in a different order produced a different fingerprint and was refused as
+  // `idempotency_key_reused` on a legitimate retry.
   return createHash('sha256')
-    .update(JSON.stringify({ type: input.type, data: input.data ?? null }))
+    .update(canonicalJson({ type: input.type, data: input.data ?? null }))
     .digest('hex');
 }
 

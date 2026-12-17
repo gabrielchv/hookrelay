@@ -275,6 +275,30 @@ describe('POST /v1/events', () => {
     expect(h.broker.published).toHaveLength(1);
   });
 
+  it('treats the same payload with different key order as the same request', async () => {
+    const h = await withApp();
+    await registerEndpoint(h);
+
+    const first = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'key-order' },
+      payload: { type: 'order.created', data: { a: 1, b: 2 } },
+    });
+    expect(first.statusCode).toBe(202);
+
+    const second = await h.app.inject({
+      method: 'POST',
+      url: '/v1/events',
+      headers: { 'idempotency-key': 'key-order' },
+      payload: { type: 'order.created', data: { b: 2, a: 1 } },
+    });
+
+    // Same event, retried with the JSON keys in a different order: replay, not 422.
+    expect(second.statusCode).toBe(200);
+    expect(second.json().eventId).toBe(first.json().eventId);
+  });
+
   it('claims an idempotency key on a short lease, then extends it on success', async () => {
     const h = await withApp();
     await registerEndpoint(h);
